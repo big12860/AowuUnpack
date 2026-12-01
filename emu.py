@@ -505,6 +505,23 @@ def main():
     for j in emu.jni_log[:40]:
         print(' ', j)
 
+    # 2) 依次调用 4 个注册的 native，找返回 dex 的
+    print()
+    print('=== 2) 调用注册的 native ===')
+    for r in emu.reg_natives:
+        fn = r['addr']
+        print('  --- 0x%x ---' % fn)
+        for envname, envval in (('env', emu.env_ptr), ('env0', 0)):
+            st, err, ret = emu.call(fn, [envval, 0, 0, 0], timeout=40)
+            print('    %s 状态=%s 返回=0x%x %s' % (envname, st, ret, err or ''))
+            if st == 'OK' and ret:
+                try:
+                    head = bytes(emu.uc.mem_read(ret, 64))
+                    print('    [ret 头]', head[:32].hex())
+                    print('    [ret 可读]', head[:16])
+                except Exception as e:
+                    print('    [ret 不可读]', e)
+
     json.dump({'jni_log':emu.jni_log,'reg_natives':emu.reg_natives},
               open(OUT_LOG,'w'), ensure_ascii=False, indent=1)
     print()
