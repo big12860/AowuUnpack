@@ -487,7 +487,10 @@ def main():
     print()
     print('=== RegisterNatives 注册表 ===')
     for r in emu.reg_natives:
-        print('  %-30s %-24s %s -> 0x%x' % (r['class'], r['method'], r['sig'], r['addr']))
+        mb = r['method'].encode('utf-8','replace')
+        sb = r['sig'].encode('utf-8','replace')
+        print('  addr=0x%-10x name[%3d]=%s' % (r['addr'], len(mb), mb.hex()))
+        print('  %-16s sig [%3d]=%s' % ('', len(sb), sb.hex()))
     print()
     print('=== JNI 调用序列（前 40）===')
     for j in emu.jni_log[:40]:
