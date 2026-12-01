@@ -355,6 +355,15 @@ class Emu:
                     print('      读取失败', e)
         return found
 
+    def init_bss_flags(self):
+        """把可疑的初始化标志置 1，试探 VM 解释器"""
+        u = self.uc
+        for off in (0x34e84, 0x34e80, 0x34e88):
+            try:
+                u.mem_write(BASE_SO + off, struct.pack('<I', 1))
+            except Exception:
+                pass
+
     def hook(self):
         u = self.uc
         self.last_pc = 0
@@ -583,6 +592,7 @@ def main():
     emu.setup()
     emu.relocate()
     emu.build_jni_tables()
+    emu.init_bss_flags()
     emu.hook()
     print('内存布局 + JNI 表就绪')
 
