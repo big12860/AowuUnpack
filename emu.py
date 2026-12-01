@@ -78,8 +78,11 @@ class Obj:
         self.addr = BASE_HEAP + Obj._next
         self.kind = kind
         self.name = kw.get('name', kind)
+        if 'data' not in kw:
+            self.data = bytearray()
         self.__dict__.update(kw)
-        self.data = bytearray()
+        if not isinstance(self.data, (bytearray, bytes)):
+            self.data = bytearray(self.data)
     def __repr__(self): return '<%s @0x%x>' % (self.kind, self.addr)
 
 class Emu:
