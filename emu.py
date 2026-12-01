@@ -109,6 +109,10 @@ class Emu:
         u.mem_map(BASE_JNI, 0x10000)
         u.mem_map(BASE_VM, 0x10000)
         u.mem_map(BASE_STR, 0x200000)
+        u.mem_map(0xDEAD0000, 0x10000)    # JNI 函数桩页
+        u.mem_map(0xBEEF0000, 0x10000)    # JavaVM 函数桩页
+        u.mem_write(0xDEAD0000, b'\xc0\x03\x5f\xd6' * 0x4000)
+        u.mem_write(0xBEEF0000, b'\xc0\x03\x5f\xd6' * 0x4000)
         u.mem_map(RET_SENTINEL, 0x1000)   # 返回哨兵页
         u.mem_write(RET_SENTINEL, b'\xc0\x03\x5f\xd6')  # ret
         u.reg_write(UC_ARM64_REG_SP, BASE_STACK + STACK_SIZE - 0x1000)
@@ -286,10 +290,10 @@ class Emu:
             self.last_pc = addr
             if len(self.pc_trace) < 200:
                 self.pc_trace.append(addr)
-            if 0xDEAD0000 <= addr < 0xDEAD1000:
+            if 0xDEAD0000 <= addr < 0xDEAE0000:
                 self.dispatch_jni(uc, (addr - 0xDEAD0000) // 8)
                 uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
-            elif 0xBEEF0000 <= addr < 0xBEEF1000:
+            elif 0xBEEF0000 <= addr < 0xBEF00000:
                 self.dispatch_vm(uc, (addr - 0xBEEF0000) // 8)
                 uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
             elif BASE_LIBC <= addr < BASE_LIBC + 0x10000:
