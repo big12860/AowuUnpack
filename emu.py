@@ -24,7 +24,7 @@ BASE_HEAP   = 0x30000000
 BASE_JNI    = 0x40000000   # JNIEnv 函数表
 BASE_VM     = 0x41000000   # JavaVM 函数表
 BASE_STR    = 0x50000000   # 字符串
-RET_SENTINEL = 0xFFFFFFFF
+RET_SENTINEL = 0x70000000   # 独立的可执行返回哨兵
 
 # JNINativeInterface 索引（标准 JNI 规范）
 JNI_IDX = {
@@ -104,6 +104,8 @@ class Emu:
         u.mem_map(BASE_JNI, 0x10000)
         u.mem_map(BASE_VM, 0x10000)
         u.mem_map(BASE_STR, 0x200000)
+        u.mem_map(RET_SENTINEL, 0x1000)   # 返回哨兵页
+        u.mem_write(RET_SENTINEL, b'\xc0\x03\x5f\xd6')  # ret
         u.reg_write(UC_ARM64_REG_SP, BASE_STACK + STACK_SIZE - 0x1000)
 
     def alloc(self, n):
@@ -153,7 +155,12 @@ class Emu:
 
     def hook(self):
         u = self.uc
+        self.last_pc = 0
+        self.pc_trace = []
         def on_code(uc, addr, size, _):
+            self.last_pc = addr
+            if len(self.pc_trace) < 200:
+                self.pc_trace.append(addr)
             if 0xDEAD0000 <= addr < 0xDEAD1000:
                 self.dispatch_jni(uc, addr - 0xDEAD0000)
                 uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
@@ -319,6 +326,11 @@ class Emu:
         try:
             u.emu_start(addr, RET_SENTINEL, timeout=timeout*1000000, count=20000000)
         except UcError as e:
+            print('    [崩溃] PC=0x%x  LR=0x%x  SP=0x%x' % (
+                u.reg_read(UC_ARM64_REG_PC), u.reg_read(UC_ARM64_REG_LR), u.reg_read(UC_ARM64_REG_SP)))
+            print('    [崩溃] 最后执行 0x%x' % getattr(self,'last_pc',0))
+            if getattr(self,'pc_trace',None):
+                print('    [崩溃] 轨迹尾部:', ['0x%x'%a for a in self.pc_trace[-10:]])
             return ('ERR', str(e), u.reg_read(UC_ARM64_REG_X0))
         return ('OK', None, u.reg_read(UC_ARM64_REG_X0))
 
