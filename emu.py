@@ -77,6 +77,7 @@ class Obj:
         Obj._next += 0x10
         self.addr = BASE_HEAP + Obj._next
         self.kind = kind
+        self.name = kw.get('name', kind)
         self.__dict__.update(kw)
         self.data = bytearray()
     def __repr__(self): return '<%s @0x%x>' % (self.kind, self.addr)
@@ -97,6 +98,8 @@ class Emu:
         self.imports = {}
         self.libc_calls = []
         self.libc_err = []
+        self.fd_files = {}
+        self.open_log = []
 
     # ---------- 内存 ----------
     def setup(self):
@@ -282,14 +285,39 @@ class Emu:
                 uc.mem_write(x0, b)
                 ret = len(b) - 1
             elif name == 'open':
+                path = self.read_cstr(int(x0))
+                self.fd_files[3] = {'path': path, 'data': bytearray()}
+                self.open_log.append(path)
                 ret = 3
-            elif name in ('write', 'close', 'chmod', 'fsync', 'setenv', '__cxa_finalize', 'syscall'):
+            elif name == 'write':
+                fd = int(x0)
+                if fd in self.fd_files and x2:
+                    self.fd_files[fd]['data'] += bytes(uc.mem_read(x1, int(x2)))
+                ret = x2
+            elif name == 'close':
+                fd = int(x0)
+                if fd in self.fd_files:
+                    f = self.fd_files.pop(fd)
+                    n = len(f['data'])
+                    if n > 0:
+                        base = f['path'].rsplit('/',1)[-1] or 'out.bin'
+                        base = ''.join(c if c.isalnum() or c in '._-' else '_' for c in base)
+                        fn = 'libc_out_%s' % base
+                        open(fn,'wb').write(bytes(f['data']))
+                        print('      [写文件] %s <- %d 字节' % (fn, n))
+                ret = 0
+            elif name in ('chmod', 'fsync', 'setenv', '__cxa_finalize', 'syscall'):
                 ret = 0
         except Exception as e:
             self.libc_err.append('%s:%s' % (name, e))
         uc.reg_write(UC_ARM64_REG_X0, ret & 0xFFFFFFFFFFFFFFFF)
         uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
 
+
+    def make_inputstream(self, data):
+        o = self.new_obj('inputstream', data=bytes(data))
+        o.pos = 0
+        return o
 
     def scan_dex(self, tag=''):
         """全内存扫描 dex 魔数，命中就 dump"""
@@ -476,6 +504,39 @@ class Emu:
             return
 
         if name.startswith('Call'):
+            # InputStream.read(byte[],int,int) / read(byte[]) 走这里
+            target = self.objs.get(x0)
+            mid    = self.objs.get(x1)
+            mname  = getattr(mid, 'mname', '')
+            if target is not None and getattr(target, 'kind', '') == 'inputstream':
+                pos = getattr(target, 'pos', 0)
+                data = getattr(target, 'data', b'')
+                if mname == 'read':
+                    # read(byte[] b) 或 read(byte[],int,int)
+                    if x3:
+                        buf, off, ln = x2, x3, uc.reg_read(UC_ARM64_REG_X4)
+                    elif x2:
+                        buf, off, ln = x2, 0, len(data) - pos
+                    else:
+                        # read() 单字节
+                        if pos < len(data):
+                            target.pos = pos + 1
+                            uc.reg_write(UC_ARM64_REG_X0, data[pos])
+                        else:
+                            uc.reg_write(UC_ARM64_REG_X0, -1 & 0xFFFFFFFFFFFFFFFF)
+                        return
+                    chunk = data[pos:pos+ln]
+                    if chunk:
+                        uc.mem_write(buf+off, chunk)
+                    target.pos = pos + len(chunk)
+                    uc.reg_write(UC_ARM64_REG_X0, len(chunk))
+                    return
+                if mname == 'close':
+                    uc.reg_write(UC_ARM64_REG_X0, 0)
+                    return
+            if name == 'CallIntMethod':
+                uc.reg_write(UC_ARM64_REG_X0, 0)
+                return
             o = self.new_obj('object')
             uc.reg_write(UC_ARM64_REG_X0, o.addr)
             return
@@ -531,6 +592,7 @@ def main():
     print('  JNI 调用数:', len(emu.jni_log))
     print('  libc 调用:', len(emu.libc_calls), emu.libc_calls[:20])
     if emu.libc_err: print('  libc 错误:', emu.libc_err[:5])
+    if emu.open_log: print('  open 路径:', emu.open_log[:10])
     print()
     print('=== RegisterNatives 注册表 ===')
     for r in emu.reg_natives:
@@ -564,6 +626,24 @@ def main():
                     print('    [ret 不可读]', e)
             emu.scan_dex('after 0x%x/%s' % (fn, envname))
 
+    # 2.5) 用 InputStream 形态调用（真实签名 getLoader(Object, InputStream)）
+    print()
+    print('=== 2.5) InputStream 形态 ===')
+    try:
+        amns_is = emu.make_inputstream(open('aowunnn.amns','rb').read())
+        print('  InputStream 对象 @0x%x, %d 字节' % (amns_is.addr, len(amns_is.data)))
+        for r in emu.reg_natives:
+            before = len(emu.jni_log)
+            st, err, ret = emu.call(r['addr'], [emu.env_ptr, amns_is.addr, 0, 0], timeout=60)
+            new = emu.jni_log[before:]
+            print('  0x%x 状态=%s 返回=0x%x JNI=%d %s' % (r['addr'], st, ret, len(new), err or ''))
+            print('     JNI:', [x.get('jni') for x in new[:20]])
+            for x in new[:10]: print('       ', x)
+            emu.scan_dex('IS 0x%x' % r['addr'])
+            amns_is.pos = 0
+    except Exception as e:
+        print('  InputStream 阶段异常:', e)
+
     # 3) 用真实 amns 当 byte[] 再调一遍
     print()
     print('=== 3) 传 amns 字节数组调用 ===')
@@ -582,7 +662,9 @@ def main():
             if ret:
                 try:
                     print('     ret头:', bytes(emu.uc.mem_read(ret,48)).hex())
-                except Exception as e: print('     ret不可读', e)
+                except Exception as e:
+                    print('     ret不可读(0x%x) x1=0x%x x2=0x%x' % (
+                        ret, emu.uc.reg_read(UC_ARM64_REG_X1), emu.uc.reg_read(UC_ARM64_REG_X2)))
             emu.scan_dex('amns 0x%x' % r['addr'])
             # 再试 (env, arr, arr, len) 之外的形态：x2=数组，x1=长度
             st2, err2, ret2 = emu.call(r['addr'], [emu.env_ptr, len(amns), o.addr, 0], timeout=60)
