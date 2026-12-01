@@ -137,6 +137,14 @@ class Emu:
         self.next_str += (len(b)+0xF) & ~0xF
         return a
 
+    def read_bytes(self, addr, maxlen=256):
+        try:
+            b = bytes(self.uc.mem_read(addr, maxlen))
+            e = b.find(b'\0')
+            return b[:e if e >= 0 else maxlen]
+        except Exception:
+            return b''
+
     def read_cstr(self, addr, maxlen=512):
         if addr in self.str_map: return self.str_map[addr]
         try:
@@ -316,9 +324,11 @@ class Emu:
                 try:
                     ent = uc.mem_read(methods + i*24, 24)
                     nm, sig, fn = struct.unpack('<QQQ', ent)
-                    mname = self.read_cstr(nm)
-                    msig  = self.read_cstr(sig)
-                    self.reg_natives.append({'class':cname,'method':mname,'sig':msig,'addr':fn})
+                    mraw = self.read_bytes(nm)
+                    sraw = self.read_bytes(sig, 512)
+                    self.reg_natives.append({'class':cname,
+                                             'method':mraw.hex(), 'sig':sraw.hex(),
+                                             'name_ptr':nm, 'sig_ptr':sig, 'addr':fn})
                 except Exception as e:
                     pass
             uc.reg_write(UC_ARM64_REG_X0, 0)
@@ -487,10 +497,9 @@ def main():
     print()
     print('=== RegisterNatives 注册表 ===')
     for r in emu.reg_natives:
-        mb = r['method'].encode('utf-8','replace')
-        sb = r['sig'].encode('utf-8','replace')
-        print('  addr=0x%-10x name[%3d]=%s' % (r['addr'], len(mb), mb.hex()))
-        print('  %-16s sig [%3d]=%s' % ('', len(sb), sb.hex()))
+        print('  addr=0x%-10x' % r['addr'])
+        print('    name(%3d) %s' % (len(r['method'])//2, r['method']))
+        print('    sig (%3d) %s' % (len(r['sig'])//2, r['sig']))
     print()
     print('=== JNI 调用序列（前 40）===')
     for j in emu.jni_log[:40]:
