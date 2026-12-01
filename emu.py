@@ -634,10 +634,11 @@ def main():
     print('=== 2.5) InputStream 形态 ===')
     try:
         amns_is = emu.make_inputstream(open('aowunnn.amns','rb').read())
-        print('  InputStream 对象 @0x%x, %d 字节' % (amns_is.addr, len(amns_is.data)))
+        ctx = emu.new_obj('context', name='android.app.Application')
+        print('  context @0x%x, InputStream @0x%x, %d 字节' % (ctx.addr, amns_is.addr, len(amns_is.data)))
         for r in emu.reg_natives:
             before = len(emu.jni_log)
-            st, err, ret = emu.call(r['addr'], [emu.env_ptr, amns_is.addr, 0, 0], timeout=60)
+            st, err, ret = emu.call(r['addr'], [emu.env_ptr, ctx.addr, amns_is.addr, 0], timeout=60)
             new = emu.jni_log[before:]
             print('  0x%x 状态=%s 返回=0x%x JNI=%d %s' % (r['addr'], st, ret, len(new), err or ''))
             print('     JNI:', [x.get('jni') for x in new[:20]])
