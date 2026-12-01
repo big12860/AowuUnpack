@@ -512,13 +512,17 @@ def main():
         fn = r['addr']
         print('  --- 0x%x ---' % fn)
         for envname, envval in (('env', emu.env_ptr), ('env0', 0)):
+            before = len(emu.jni_log)
             st, err, ret = emu.call(fn, [envval, 0, 0, 0], timeout=40)
             print('    %s 状态=%s 返回=0x%x %s' % (envname, st, ret, err or ''))
+            new = emu.jni_log[before:]
+            print('      JNI %d 次: %s' % (len(new), [x.get('jni') for x in new[:25]]))
+            for x in new[:12]:
+                print('        ', x)
             if st == 'OK' and ret:
                 try:
                     head = bytes(emu.uc.mem_read(ret, 64))
                     print('    [ret 头]', head[:32].hex())
-                    print('    [ret 可读]', head[:16])
                 except Exception as e:
                     print('    [ret 不可读]', e)
 
