@@ -92,6 +92,7 @@ class Emu:
         self.str_map = {}         # addr -> str
         self.next_str = 0
         self.heap_off = 0
+        self.unresolved = []
 
     # ---------- 内存 ----------
     def setup(self):
@@ -152,6 +153,67 @@ class Emu:
             u.mem_write(vm_tbl + idx*8, struct.pack('<Q', 0xBEEF0000 + idx))
         self.vm_ptr = BASE_VM + 0x8000
         u.mem_write(self.vm_ptr, struct.pack('<Q', vm_tbl))
+
+
+    def relocate(self):
+        """处理 ELF64 重定位：.rela.dyn (R_AARCH64_RELATIVE) 和 .rela.plt (R_AARCH64_JUMP_SLOT)"""
+        import struct
+        d = self.so
+        u = self.uc
+        e_shoff = struct.unpack('<Q', d[0x28:0x30])[0]
+        e_shentsize = struct.unpack('<H', d[0x3A:0x3C])[0]
+        e_shnum = struct.unpack('<H', d[0x3C:0x3E])[0]
+        e_shstrndx = struct.unpack('<H', d[0x3E:0x40])[0]
+        secs = []
+        for i in range(e_shnum):
+            o = e_shoff + i*e_shentsize
+            name,typ,flags,addr,off,size,link,info,align,entsize = struct.unpack('<IIQQQQIIQQ', d[o:o+64])
+            secs.append(dict(name=name,typ=typ,addr=addr,off=off,size=size,entsize=entsize))
+        shstr = secs[e_shstrndx]
+        def sname(n):
+            s = d[shstr['off']+n:]
+            return s[:s.index(b'\0')].decode('latin-1')
+
+        rel_cnt = 0
+        for sec in secs:
+            nm = sname(sec['name'])
+            if nm not in ('.rela.dyn', '.rela.plt'):
+                continue
+            n = sec['size'] // 24
+            for i in range(n):
+                o = sec['off'] + i*24
+                r_offset, r_info, r_addend = struct.unpack('<QQq', d[o:o+24])
+                r_type = r_info & 0xFFFFFFFF
+                target = BASE_SO + r_offset
+                if r_type == 1027:      # R_AARCH64_RELATIVE
+                    val = BASE_SO + r_addend
+                    u.mem_write(target, struct.pack('<Q', val))
+                    rel_cnt += 1
+                elif r_type == 1026:    # R_AARCH64_GLOB_DAT
+                    val = BASE_SO + r_addend
+                    u.mem_write(target, struct.pack('<Q', val))
+                    rel_cnt += 1
+                elif r_type == 257:     # R_AARCH64_ABS64
+                    val = BASE_SO + r_addend
+                    u.mem_write(target, struct.pack('<Q', val))
+                    rel_cnt += 1
+                elif r_type == 1025:    # R_AARCH64_JUMP_SLOT -> 未解析的导入函数
+                    # 写成哨兵，让 hook 捕获
+                    u.mem_write(target, struct.pack('<Q', 0xCAFE0000 + (i & 0xFFF)))
+                    rel_cnt += 1
+        print('  重定位完成: %d 条' % rel_cnt)
+
+    def hook_unresolved(self):
+        """hook 未解析的导入函数（JUMP_SLOT 哨兵）"""
+        u = self.uc
+        def on_code(uc, addr, size, _):
+            if 0xCAFE0000 <= addr < 0xCAFE1000:
+                idx = addr - 0xCAFE0000
+                self.unresolved.append(idx)
+                # 默认返回 0
+                uc.reg_write(UC_ARM64_REG_X0, 0)
+                uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
+        u.hook_add(UC_HOOK_CODE, on_code)
 
     def hook(self):
         u = self.uc
@@ -339,8 +401,10 @@ def main():
     print('so:', len(so))
     emu = Emu(so)
     emu.setup()
+    emu.relocate()
     emu.build_jni_tables()
     emu.hook()
+    emu.hook_unresolved()
     print('内存布局 + JNI 表就绪')
 
     # 1) JNI_OnLoad
