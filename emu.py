@@ -24,6 +24,7 @@ BASE_HEAP   = 0x30000000
 BASE_JNI    = 0x40000000   # JNIEnv 函数表
 BASE_VM     = 0x41000000   # JavaVM 函数表
 BASE_STR    = 0x50000000   # 字符串
+BASE_LIBC   = 0x60000000   # libc 导入 stub 页
 RET_SENTINEL = 0x70000000   # 独立的可执行返回哨兵
 
 # JNINativeInterface 索引（标准 JNI 规范）
@@ -93,6 +94,9 @@ class Emu:
         self.next_str = 0
         self.heap_off = 0
         self.unresolved = []
+        self.imports = {}
+        self.libc_calls = []
+        self.libc_err = []
 
     # ---------- 内存 ----------
     def setup(self):
@@ -156,8 +160,7 @@ class Emu:
 
 
     def relocate(self):
-        """处理 ELF64 重定位：.rela.dyn (R_AARCH64_RELATIVE) 和 .rela.plt (R_AARCH64_JUMP_SLOT)"""
-        import struct
+        """ELF64 重定位：RELATIVE 加基址；GLOB_DAT/JUMP_SLOT 按符号名绑到 libc stub"""
         d = self.so
         u = self.uc
         e_shoff = struct.unpack('<Q', d[0x28:0x30])[0]
@@ -168,52 +171,112 @@ class Emu:
         for i in range(e_shnum):
             o = e_shoff + i*e_shentsize
             name,typ,flags,addr,off,size,link,info,align,entsize = struct.unpack('<IIQQQQIIQQ', d[o:o+64])
-            secs.append(dict(name=name,typ=typ,addr=addr,off=off,size=size,entsize=entsize))
+            secs.append(dict(name=name,typ=typ,addr=addr,off=off,size=size,link=link,entsize=entsize))
         shstr = secs[e_shstrndx]
         def sname(n):
-            s = d[shstr['off']+n:]
-            return s[:s.index(b'\0')].decode('latin-1')
+            x = d[shstr['off']+n:]
+            return x[:x.index(b'\0')].decode('latin-1')
+
+        dynsym = dynstr = None
+        for sec in secs:
+            n = sname(sec['name'])
+            if n == '.dynsym': dynsym = sec
+            elif n == '.dynstr': dynstr = sec
+        def symname(idx):
+            o = dynsym['off'] + idx*24
+            nameoff = struct.unpack('<I', d[o:o+4])[0]
+            x = d[dynstr['off']+nameoff:]
+            return x[:x.index(b'\0')].decode('latin-1')
+
+        # libc stub 页：每符号 16 字节，写入 ret
+        u.mem_map(BASE_LIBC, 0x10000)
+        u.mem_write(BASE_LIBC, b'\xc0\x03\x5f\xd6' * 0x4000)
 
         rel_cnt = 0
+        imported = {}
         for sec in secs:
             nm = sname(sec['name'])
             if nm not in ('.rela.dyn', '.rela.plt'):
                 continue
-            n = sec['size'] // 24
-            for i in range(n):
+            for i in range(sec['size'] // 24):
                 o = sec['off'] + i*24
                 r_offset, r_info, r_addend = struct.unpack('<QQq', d[o:o+24])
                 r_type = r_info & 0xFFFFFFFF
+                r_sym  = r_info >> 32
                 target = BASE_SO + r_offset
-                if r_type == 1027:      # R_AARCH64_RELATIVE
-                    val = BASE_SO + r_addend
-                    u.mem_write(target, struct.pack('<Q', val))
-                    rel_cnt += 1
-                elif r_type == 1026:    # R_AARCH64_GLOB_DAT
-                    val = BASE_SO + r_addend
-                    u.mem_write(target, struct.pack('<Q', val))
-                    rel_cnt += 1
-                elif r_type == 257:     # R_AARCH64_ABS64
-                    val = BASE_SO + r_addend
-                    u.mem_write(target, struct.pack('<Q', val))
-                    rel_cnt += 1
-                elif r_type == 1025:    # R_AARCH64_JUMP_SLOT -> 未解析的导入函数
-                    # 写成哨兵，让 hook 捕获
-                    u.mem_write(target, struct.pack('<Q', 0xCAFE0000 + (i & 0xFFF)))
-                    rel_cnt += 1
-        print('  重定位完成: %d 条' % rel_cnt)
+                if r_type == 1027:                      # R_AARCH64_RELATIVE
+                    u.mem_write(target, struct.pack('<Q', BASE_SO + r_addend))
+                elif r_type in (1026, 257, 1025):       # GLOB_DAT / ABS64 / JUMP_SLOT
+                    if r_sym == 0:
+                        u.mem_write(target, struct.pack('<Q', 0))
+                    else:
+                        sname_ = symname(r_sym)
+                        if sname_ not in imported:
+                            imported[sname_] = BASE_LIBC + len(imported)*16
+                        u.mem_write(target, struct.pack('<Q', imported[sname_]))
+                rel_cnt += 1
+        self.imports = imported
+        print('  重定位 %d 条, 导入 %d: %s' % (rel_cnt, len(imported), ','.join(sorted(imported))))
 
-    def hook_unresolved(self):
-        """hook 未解析的导入函数（JUMP_SLOT 哨兵）"""
-        u = self.uc
-        def on_code(uc, addr, size, _):
-            if 0xCAFE0000 <= addr < 0xCAFE1000:
-                idx = addr - 0xCAFE0000
-                self.unresolved.append(idx)
-                # 默认返回 0
-                uc.reg_write(UC_ARM64_REG_X0, 0)
-                uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
-        u.hook_add(UC_HOOK_CODE, on_code)
+    def dispatch_libc(self, uc, addr):
+        """模拟 libc 导入"""
+        name = None
+        for k, v in self.imports.items():
+            if v == addr:
+                name = k
+                break
+        x0 = uc.reg_read(UC_ARM64_REG_X0)
+        x1 = uc.reg_read(UC_ARM64_REG_X1)
+        x2 = uc.reg_read(UC_ARM64_REG_X2)
+        x3 = uc.reg_read(UC_ARM64_REG_X3)
+        self.libc_calls.append(name)
+        ret = 0
+        try:
+            if name == 'malloc':
+                ret = self.alloc(max(int(x0), 16))
+            elif name == 'free':
+                ret = 0
+            elif name == 'memcpy':
+                data = bytes(uc.mem_read(x1, int(x2))) if x2 else b''
+                if data: uc.mem_write(x0, data)
+                ret = x0
+            elif name == 'strncpy':
+                data = b''
+                n = int(x2)
+                p = int(x1)
+                while len(data) < n:
+                    c = bytes(uc.mem_read(p+len(data), 1))
+                    if c == b'\0':
+                        data += b'\0' * (n - len(data))
+                        break
+                    data += c
+                if data: uc.mem_write(x0, data)
+                ret = x0
+            elif name == 'strlen':
+                n = 0
+                while bytes(uc.mem_read(int(x0)+n, 1)) != b'\0':
+                    n += 1
+                ret = n
+            elif name == 'strcmp':
+                a = self.read_cstr(int(x0)); b = self.read_cstr(int(x1))
+                ret = 0 if a == b else (1 if a > b else (-1 & 0xFFFFFFFFFFFFFFFF))
+            elif name == 'snprintf':
+                fmt = self.read_cstr(int(x1))
+                try:
+                    out = fmt.replace('%d', str(int(x2))).replace('%s', self.read_cstr(int(x2)))
+                except Exception:
+                    out = fmt
+                b = out.encode() + b'\0'
+                uc.mem_write(x0, b)
+                ret = len(b) - 1
+            elif name == 'open':
+                ret = 3
+            elif name in ('write', 'close', 'chmod', 'fsync', 'setenv', '__cxa_finalize', 'syscall'):
+                ret = 0
+        except Exception as e:
+            self.libc_err.append('%s:%s' % (name, e))
+        uc.reg_write(UC_ARM64_REG_X0, ret & 0xFFFFFFFFFFFFFFFF)
+        uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
 
     def hook(self):
         u = self.uc
@@ -229,6 +292,8 @@ class Emu:
             elif 0xBEEF0000 <= addr < 0xBEEF1000:
                 self.dispatch_vm(uc, addr - 0xBEEF0000)
                 uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
+            elif BASE_LIBC <= addr < BASE_LIBC + 0x10000:
+                self.dispatch_libc(uc, addr)
         u.hook_add(UC_HOOK_CODE, on_code)
 
     # ---------- JNI 分发 ----------
@@ -404,7 +469,6 @@ def main():
     emu.relocate()
     emu.build_jni_tables()
     emu.hook()
-    emu.hook_unresolved()
     print('内存布局 + JNI 表就绪')
 
     # 1) JNI_OnLoad
@@ -414,6 +478,8 @@ def main():
     print('  状态:', st, err or '')
     print('  返回:', hex(ret))
     print('  JNI 调用数:', len(emu.jni_log))
+    print('  libc 调用:', len(emu.libc_calls), emu.libc_calls[:20])
+    if emu.libc_err: print('  libc 错误:', emu.libc_err[:5])
     print()
     print('=== RegisterNatives 注册表 ===')
     for r in emu.reg_natives:
