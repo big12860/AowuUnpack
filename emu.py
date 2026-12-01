@@ -386,7 +386,10 @@ class Emu:
             mname = self.read_cstr(x2)
             msig  = self.read_cstr(x3)
             m = self.new_obj('method', cname=cname, mname=mname, sig=msig)
-            self.jni_log.append({'jni':name,'class':cname,'method':mname,'sig':msig})
+            self.jni_log.append({'jni':name,'class':cname,
+                                 'method':mname.encode('utf-8','replace').hex(),
+                                 'sig':msig.encode('utf-8','replace').hex(),
+                                 'ret':'0x%x'%m.addr})
             uc.reg_write(UC_ARM64_REG_X0, m.addr)
             return
 
@@ -571,7 +574,7 @@ def main():
         print('  数组对象 @0x%x' % o.addr)
         for r in emu.reg_natives:
             before = len(emu.jni_log)
-            st, err, ret = emu.call(r['addr'], [emu.env_ptr, o.addr, o.addr, 0], timeout=60)
+            st, err, ret = emu.call(r['addr'], [emu.env_ptr, o.addr, o.addr, len(amns)], timeout=60)
             new = emu.jni_log[before:]
             print('  0x%x 状态=%s 返回=0x%x JNI=%d %s' % (r['addr'], st, ret, len(new), err or ''))
             print('     JNI:', [x.get('jni') for x in new[:20]])
@@ -581,6 +584,10 @@ def main():
                     print('     ret头:', bytes(emu.uc.mem_read(ret,48)).hex())
                 except Exception as e: print('     ret不可读', e)
             emu.scan_dex('amns 0x%x' % r['addr'])
+            # 再试 (env, arr, arr, len) 之外的形态：x2=数组，x1=长度
+            st2, err2, ret2 = emu.call(r['addr'], [emu.env_ptr, len(amns), o.addr, 0], timeout=60)
+            print('    [变体 x1=len] 状态=%s 返回=0x%x %s' % (st2, ret2, err2 or ''))
+            emu.scan_dex('变体 0x%x' % r['addr'])
     except Exception as e:
         print('  amns 阶段异常:', e)
 
