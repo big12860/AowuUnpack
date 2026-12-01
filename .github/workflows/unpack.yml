@@ -1,0 +1,48 @@
+name: Unpack Aowu shell
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install deps
+        run: |
+          pip install unicorn capstone lief
+          python -c "import unicorn,capstone,lief; print('unicorn',unicorn.__version__)"
+
+      - name: Run emulator
+        run: |
+          python3 emu.py 2>&1 | tee emu_out.txt || true
+          echo "=== 输出 ==="
+          cat emu_out.txt
+
+      - name: Check dump
+        run: |
+          if [ -f dumped.dex ]; then
+            echo "=== dumped.dex ==="
+            ls -lh dumped.dex
+            xxd dumped.dex | head -5
+          else
+            echo "未产出 dex"
+          fi
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: aowu-unpack
+          path: |
+            emu_log.json
+            emu_out.txt
+            dumped.dex
+          if-no-files-found: warn
