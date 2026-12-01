@@ -290,6 +290,40 @@ class Emu:
         uc.reg_write(UC_ARM64_REG_X0, ret & 0xFFFFFFFFFFFFFFFF)
         uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
 
+
+    def scan_dex(self, tag=''):
+        """全内存扫描 dex 魔数，命中就 dump"""
+        u = self.uc
+        found = []
+        for base, size in ((BASE_SO, 0x40000), (BASE_HEAP, 0x200000),
+                           (BASE_STR, 0x200000), (BASE_STACK, STACK_SIZE)):
+            try:
+                buf = bytes(u.mem_read(base, size))
+            except Exception:
+                continue
+            i = 0
+            while True:
+                i = buf.find(b'dex\n', i)
+                if i < 0: break
+                found.append(base + i)
+                i += 4
+        if found:
+            print('    [dex 命中%s] %s' % (tag, ['0x%x'%a for a in found[:8]]))
+            for n, a in enumerate(found[:4]):
+                try:
+                    head = bytes(u.mem_read(a, 0x70))
+                    import struct as _s
+                    fsize = _s.unpack('<I', head[0x20:0x24])[0]
+                    hsize = _s.unpack('<I', head[0x24:0x28])[0]
+                    print('      0x%x file_size=%d header=%d' % (a, fsize, hsize))
+                    if 0x70 <= fsize <= 0x4000000:
+                        blob = bytes(u.mem_read(a, fsize))
+                        open('dumped_%d.dex' % n, 'wb').write(blob)
+                        print('      已保存 dumped_%d.dex (%d 字节)' % (n, len(blob)))
+                except Exception as e:
+                    print('      读取失败', e)
+        return found
+
     def hook(self):
         u = self.uc
         self.last_pc = 0
@@ -525,6 +559,30 @@ def main():
                     print('    [ret 头]', head[:32].hex())
                 except Exception as e:
                     print('    [ret 不可读]', e)
+            emu.scan_dex('after 0x%x/%s' % (fn, envname))
+
+    # 3) 用真实 amns 当 byte[] 再调一遍
+    print()
+    print('=== 3) 传 amns 字节数组调用 ===')
+    try:
+        amns = open('aowunnn.amns','rb').read()
+        print('  amns 大小:', len(amns))
+        o = emu.new_obj('bytearray', size=len(amns), data=bytearray(amns))
+        print('  数组对象 @0x%x' % o.addr)
+        for r in emu.reg_natives:
+            before = len(emu.jni_log)
+            st, err, ret = emu.call(r['addr'], [emu.env_ptr, o.addr, o.addr, 0], timeout=60)
+            new = emu.jni_log[before:]
+            print('  0x%x 状态=%s 返回=0x%x JNI=%d %s' % (r['addr'], st, ret, len(new), err or ''))
+            print('     JNI:', [x.get('jni') for x in new[:20]])
+            for x in new[:10]: print('       ', x)
+            if ret:
+                try:
+                    print('     ret头:', bytes(emu.uc.mem_read(ret,48)).hex())
+                except Exception as e: print('     ret不可读', e)
+            emu.scan_dex('amns 0x%x' % r['addr'])
+    except Exception as e:
+        print('  amns 阶段异常:', e)
 
     json.dump({'jni_log':emu.jni_log,'reg_natives':emu.reg_natives},
               open(OUT_LOG,'w'), ensure_ascii=False, indent=1)
