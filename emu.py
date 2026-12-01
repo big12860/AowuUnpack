@@ -147,14 +147,14 @@ class Emu:
         # JNIEnv: 指针 -> 函数表
         jni_tbl = BASE_JNI
         for idx in IDX2NAME:
-            u.mem_write(jni_tbl + idx*8, struct.pack('<Q', 0xDEAD0000 + idx))
+            u.mem_write(jni_tbl + idx*8, struct.pack('<Q', 0xDEAD0000 + idx*8))
         self.env_ptr = BASE_JNI + 0x8000
         u.mem_write(self.env_ptr, struct.pack('<Q', jni_tbl))
 
         # JavaVM
         vm_tbl = BASE_VM
         for idx in VM_IDX.values():
-            u.mem_write(vm_tbl + idx*8, struct.pack('<Q', 0xBEEF0000 + idx))
+            u.mem_write(vm_tbl + idx*8, struct.pack('<Q', 0xBEEF0000 + idx*8))
         self.vm_ptr = BASE_VM + 0x8000
         u.mem_write(self.vm_ptr, struct.pack('<Q', vm_tbl))
 
@@ -287,10 +287,10 @@ class Emu:
             if len(self.pc_trace) < 200:
                 self.pc_trace.append(addr)
             if 0xDEAD0000 <= addr < 0xDEAD1000:
-                self.dispatch_jni(uc, addr - 0xDEAD0000)
+                self.dispatch_jni(uc, (addr - 0xDEAD0000) // 8)
                 uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
             elif 0xBEEF0000 <= addr < 0xBEEF1000:
-                self.dispatch_vm(uc, addr - 0xBEEF0000)
+                self.dispatch_vm(uc, (addr - 0xBEEF0000) // 8)
                 uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_LR))
             elif BASE_LIBC <= addr < BASE_LIBC + 0x10000:
                 self.dispatch_libc(uc, addr)
